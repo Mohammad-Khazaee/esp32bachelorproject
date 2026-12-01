@@ -6,7 +6,6 @@
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
 
-#include <math.h>
 #include <string.h>
 
 // =====================================
@@ -23,16 +22,8 @@ const uint8_t TARGET_UUID[16] = {
   0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC
 };
 
-const float RSSI_AT_1M = -59.0;
-const float PATH_LOSS_EXPONENT = 2.0;
-
-const int FILTER_SIZE = 1;
-
-int rssiSamples[FILTER_SIZE];
-int sampleIndex = 0;
-int sampleCount = 0;
-
 uint32_t packetCounter = 0;
+
 
 // =====================================
 // ESP-NOW CONFIGURATION
@@ -44,58 +35,20 @@ uint8_t broadcastAddress[] = {
   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
 
-// اطلاعات ارسالی بین دو ESP32
+
+// =====================================
+// DATA STRUCTURE
+// =====================================
+
 typedef struct __attribute__((packed)) {
 
   char uuid[37];
 
   int32_t rssi;
 
-  float filteredRSSI;
-
-  float distance;
-
   uint32_t packetID;
 
 } BeaconPacket;
-
-
-// =====================================
-// DISTANCE CALCULATION
-// =====================================
-
-float estimateDistance(float rssi) {
-
-  float exponent =
-    (RSSI_AT_1M - rssi) /
-    (10.0 * PATH_LOSS_EXPONENT);
-
-  return pow(10.0, exponent);
-}
-
-
-// =====================================
-// RSSI FILTER
-// =====================================
-
-float getFilteredRSSI(int newRSSI) {
-
-  rssiSamples[sampleIndex] = newRSSI;
-
-  sampleIndex = (sampleIndex + 1) % FILTER_SIZE;
-
-  if (sampleCount < FILTER_SIZE) {
-    sampleCount++;
-  }
-
-  long sum = 0;
-
-  for (int i = 0; i < sampleCount; i++) {
-    sum += rssiSamples[i];
-  }
-
-  return (float)sum / sampleCount;
-}
 
 
 // =====================================
@@ -105,6 +58,7 @@ float getFilteredRSSI(int newRSSI) {
 bool isTargetIBeacon(String data) {
 
   int len = data.length();
+
   int uuidOffset = -1;
 
   if (len >= 25 &&
@@ -132,6 +86,7 @@ bool isTargetIBeacon(String data) {
     if ((uint8_t)data[uuidOffset + i] != TARGET_UUID[i]) {
       return false;
     }
+
   }
 
   return true;
@@ -142,7 +97,7 @@ bool isTargetIBeacon(String data) {
 // SEND DATA USING ESP-NOW
 // =====================================
 
-void sendBeaconData(int rssi, float filteredRSSI, float distance, String uuid) {
+void sendBeaconData(int rssi, String uuid) {
 
   BeaconPacket packet = {};
 
@@ -152,10 +107,6 @@ void sendBeaconData(int rssi, float filteredRSSI, float distance, String uuid) {
   );
 
   packet.rssi = rssi;
-
-  packet.filteredRSSI = filteredRSSI;
-
-  packet.distance = distance;
 
   packet.packetID = ++packetCounter;
 
@@ -167,14 +118,14 @@ void sendBeaconData(int rssi, float filteredRSSI, float distance, String uuid) {
 
   if (result == ESP_OK) {
 
-    // Serial.println("ESP-NOW: Packet queued");
+    // Packet queued successfully
 
   } else {
 
-    // Serial.print("ESP-NOW Send Error: ");
-    // Serial.println(result);
+    // ESP-NOW send error
 
   }
+
 }
 
 
@@ -196,10 +147,9 @@ void onDataReceived(
 
   memcpy(&packet, data, sizeof(packet));
 
-  // Serial.println();
-  // Serial.println("========== REMOTE ESP32 ==========");
+  // Ensure valid string termination
 
-  // Serial.print("Sender MAC: ");
+  packet.uuid[sizeof(packet.uuid) - 1] = '\0';
 
   char macStr[18];
 
@@ -215,28 +165,21 @@ void onDataReceived(
     info->src_addr[5]
   );
 
-    String tag_id = String(packet.uuid);
-    String db = String(packet.rssi);
+  Serial.print("{");
 
-    Serial.print("{");
+  Serial.print("\"source\":\"");
+  Serial.print("remote");
+  Serial.print("\"");
 
-    Serial.print("\"source\":\"");
-    Serial.print("remote");
-    Serial.print("\"");
+  Serial.print(",\"tag_id\":\"");
+  Serial.print(packet.uuid);
+  Serial.print("\"");
 
-    Serial.print(",\"tag_id\":\"");
+  Serial.print(",\"db\":\"");
+  Serial.print(packet.rssi);
+  Serial.print("\"");
 
-    Serial.print(packet.uuid);
-    Serial.print("\"");
-
-    Serial.print(",\"db\":\"");
-    Serial.print(db);
-    Serial.print("\"");
-
-    Serial.println("}");
-
-
-
+  Serial.println("}");
 
 }
 
@@ -258,16 +201,12 @@ void initESPNow() {
     WIFI_SECOND_CHAN_NONE
   );
 
-  // Serial.print("ESP32 MAC: ");
-  // Serial.println(WiFi.macAddress());
-
   if (esp_now_init() != ESP_OK) {
-
-    // Serial.println("ESP-NOW Initialization Failed!");
 
     while (true) {
       delay(1000);
     }
+
   }
 
   esp_now_peer_info_t peerInfo = {};
@@ -286,16 +225,13 @@ void initESPNow() {
 
   if (esp_now_add_peer(&peerInfo) != ESP_OK) {
 
-    // Serial.println("Failed to add ESP-NOW peer!");
-
     while (true) {
       delay(1000);
     }
+
   }
 
   esp_now_register_recv_cb(onDataReceived);
-
-  // Serial.println("ESP-NOW initialized successfully!");
 
 }
 
@@ -321,13 +257,42 @@ class BeaconCallbacks : public BLEAdvertisedDeviceCallbacks {
 
     int rssi = device.getRSSI();
 
-    float filteredRSSI = getFilteredRSSI(rssi);
-
-    float distance = estimateDistance(filteredRSSI);
-
     String db = String(rssi);
 
-    
+
+    // =================================
+    // EXTRACT UUID
+    // =================================
+
+    String result = "";
+
+    if (manufacturerData.length() > 0) {
+
+      for (
+        int i = 4;
+        i < manufacturerData.length() - 5;
+        i++
+      ) {
+
+        char buffer[3];
+
+        sprintf(
+          buffer,
+          "%02X",
+          (uint8_t)manufacturerData[i]
+        );
+
+        result += buffer;
+
+      }
+
+    }
+
+
+    // =================================
+    // PRINT LOCAL DATA
+    // =================================
+
     Serial.print("{");
 
     Serial.print("\"source\":\"");
@@ -335,17 +300,6 @@ class BeaconCallbacks : public BLEAdvertisedDeviceCallbacks {
     Serial.print("\"");
 
     Serial.print(",\"tag_id\":\"");
-
-    String result = "";
-    if (manufacturerData.length() > 0) {
-
-        for (int i = 4; i < manufacturerData.length() - 5; i++) {
-            char buffer[3];
-            sprintf(buffer, "%02X", (uint8_t)manufacturerData[i]);
-            result += buffer;
-        }
-    }
-
     Serial.print(result);
     Serial.print("\"");
 
@@ -355,11 +309,13 @@ class BeaconCallbacks : public BLEAdvertisedDeviceCallbacks {
 
     Serial.println("}");
 
-    // ارسال اطلاعات Beacon به ESP32 دیگر
+
+    // =================================
+    // SEND DATA USING ESP-NOW
+    // =================================
+
     sendBeaconData(
       rssi,
-      filteredRSSI,
-      distance,
       result
     );
 
@@ -378,15 +334,14 @@ void setup() {
 
   delay(2000);
 
-  // Serial.println();
-  // Serial.println("================================");
-  // Serial.println(" ESP32 BLE + ESP-NOW SYSTEM");
-  // Serial.println("================================");
 
-  // ابتدا ESP-NOW
+  // ESP-NOW INITIALIZATION
+
   initESPNow();
 
-  // سپس BLE
+
+  // BLE INITIALIZATION
+
   BLEDevice::init("");
 
   pBLEScan = BLEDevice::getScan();
@@ -401,10 +356,6 @@ void setup() {
 
   pBLEScan->setWindow(99);
 
-  // Serial.println("BLE Scanner Ready!");
-
-  // Serial.println("Waiting for Beacon...");       
-
 }
 
 
@@ -414,8 +365,7 @@ void setup() {
 
 void loop() {
 
-  BLEScanResults* results =
-    pBLEScan->start(1, false);
+  pBLEScan->start(1, false);
 
   pBLEScan->clearResults();
 
